@@ -2,9 +2,11 @@ import type {
   FilmChunkInput,
   FilmData,
 } from '@gravllift/halo-helpers/src/film-data';
-import type { FilmPlayerTeam } from './index';
+import type { FilmPlayerTeam, MapVariantData } from './index';
 
-export { FilmPlayerTeam };
+export { FilmPlayerTeam, MapVariantData, MapVariantObjective } from './index';
+
+export function parseMapVariant(bytes: ArrayBuffer): Promise<MapVariantData>;
 
 export function parseFilm(chunks: FilmChunkInput[]): Promise<FilmData>;
 export function parseFilmWithTeams(

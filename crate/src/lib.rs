@@ -543,6 +543,17 @@ impl<'a> From<&'a Level> for LevelData<'a> {
 }
 
 #[wasm_bindgen]
+pub fn parse_map_variant(bytes: &[u8]) -> Result<String, JsValue> {
+    let map = filmshell::map_variant::MapVariant::from_bytes(bytes)
+        .map_err(|error| JsValue::from_str(&error.to_string()))?;
+    serde_json::to_string(&serde_json::json!({
+        "level": map.level,
+        "objectives": map.objectives(),
+    }))
+    .map_err(|error| JsValue::from_str(&error.to_string()))
+}
+
+#[wasm_bindgen]
 pub fn parse_film(chunks: &JsValue) -> Result<String, JsValue> {
     parse_film_inner(chunks, &[])
 }

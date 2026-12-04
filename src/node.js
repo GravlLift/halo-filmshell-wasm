@@ -26,6 +26,11 @@ export async function parseFilm(chunks) {
   return JSON.parse(module.parse_film(chunks));
 }
 
+export async function parseMapVariant(bytes) {
+  const module = await getModule();
+  return JSON.parse(module.parse_map_variant(new Uint8Array(bytes)));
+}
+
 export async function parseFilmWithTeams(chunks, players) {
   const module = await getModule();
   return JSON.parse(
