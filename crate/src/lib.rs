@@ -7,9 +7,9 @@ use filmshell::research::{
 };
 use filmshell::{
     Ammo, Chunk, ChunkKind, Coordinates, Energy, EntityId, EquipmentCharge, Event, Film, GameMode,
-    GameVariant, GrenadeCount, GroundWeapon, Header, Heat, Highlight, Input, Kill, Life,
+    GameVariant, GrenadeCount, GroundWeapon, Header, Heat, HeldSlot, Highlight, Input, Kill, Life,
     MedalAward, PathPoint, Player, PlayerId, Ride, Sample, Scoreboard, TeamId, Tick, TimedEvent,
-    VehicleTrack, WorldObject, Zone,
+    VehicleTrack, WeaponSlot, WorldObject, Zone,
 };
 use js_sys::{Array, ArrayBuffer, Reflect, Uint8Array};
 use serde::{Deserialize, Serialize};
@@ -124,6 +124,8 @@ struct InventoryStateData<'a> {
     heat: Vec<Heat>,
     grenades: Vec<GrenadeCount>,
     equipment: Vec<EquipmentCharge>,
+    weapons: Vec<WeaponSlot>,
+    held: Vec<HeldSlot>,
 }
 
 #[derive(Clone, Copy)]
@@ -235,6 +237,20 @@ fn inventory_states<'a>(film: &'a Film, owners: &[PathOwner]) -> Vec<PlayerState
                 .equipment
                 .push(*value);
         }
+        for value in &source.weapons {
+            states
+                .entry(path_player(player.id, value.tick, owners))
+                .or_default()
+                .weapons
+                .push(*value);
+        }
+        for value in &source.held {
+            states
+                .entry(path_player(player.id, value.tick, owners))
+                .or_default()
+                .held
+                .push(*value);
+        }
     }
     states
         .into_iter()
@@ -244,6 +260,8 @@ fn inventory_states<'a>(film: &'a Film, owners: &[PathOwner]) -> Vec<PlayerState
             state.heat.sort_by_key(|value| value.tick);
             state.grenades.sort_by_key(|value| value.tick);
             state.equipment.sort_by_key(|value| value.tick);
+            state.weapons.sort_by_key(|value| value.tick);
+            state.held.sort_by_key(|value| value.tick);
             PlayerStateData { player_id, state }
         })
         .collect()
