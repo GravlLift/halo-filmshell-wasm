@@ -1,9 +1,10 @@
 use filmshell::game::{Grenade, Level, LevelBox};
 use filmshell::research::{
-    components::Params,
+    components::{self, Component, Params, Table},
     container::{Film as RawFilm, Framing},
+    grenades as research_grenades,
     payload::{self, Reader},
-    zones as research_zones,
+    snapshot, zones as research_zones,
 };
 use filmshell::{
     Ammo, Chunk, ChunkKind, Coordinates, Energy, EntityId, EquipmentCharge, Event, Film, GameMode,
@@ -31,8 +32,11 @@ struct FilmData<'a> {
     vehicles: &'a [VehicleTrack],
     rides: Vec<Ride>,
     world_objects: &'a [WorldObject],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    camo_pickups: Option<Vec<CamoPickup>>,
     ground_weapons: &'a [GroundWeapon],
     grenade_flights: Vec<GrenadeFlightData<'a>>,
+    projectile_flights: Vec<ProjectileFlightData<'a>>,
     zones: &'a [Zone],
     hill_score: Option<HillScoreData>,
     events: Vec<Cow<'a, TimedEvent>>,
@@ -114,6 +118,64 @@ struct GrenadeFlightData<'a> {
     path: &'a [PathPoint],
     end: Tick,
     deleted: bool,
+}
+
+#[derive(Serialize)]
+struct ProjectileFlightData<'a> {
+    player: Option<PlayerId>,
+    projectile: filmshell::TagId,
+    path: &'a [PathPoint],
+    end: Tick,
+    deleted: bool,
+}
+
+#[derive(Serialize)]
+struct CamoPickup {
+    tag: filmshell::TagId,
+    position: CamoPosition,
+    from: Tick,
+    removed: Option<Tick>,
+}
+
+#[derive(Serialize)]
+struct CamoPosition {
+    x: f64,
+    y: f64,
+}
+
+struct CamoSnapshot {
+    tick: Tick,
+    items: Vec<((u32, u32), [f32; 3])>,
+}
+
+fn camo_pickups_from_snapshots(
+    snapshots: &[CamoSnapshot],
+    deletions: &BTreeMap<(u32, u32), Vec<Tick>>,
+) -> Vec<CamoPickup> {
+    let mut pickups = Vec::new();
+    for (index, current) in snapshots.iter().enumerate() {
+        let next = snapshots.get(index + 1).map(|snapshot| snapshot.tick);
+        for &(entity, position) in &current.items {
+            let deletion = deletions
+                .get(&entity)
+                .and_then(|ticks| ticks.iter().copied().find(|tick| *tick >= current.tick));
+            let removed = match (next, deletion) {
+                (Some(next), Some(deletion)) => Some(next.min(deletion)),
+                (Some(next), None) => Some(next),
+                (None, deletion) => deletion,
+            };
+            pickups.push(CamoPickup {
+                tag: filmshell::TagId(0xe7be9f5c),
+                position: CamoPosition {
+                    x: -10.0 * position[1] as f64,
+                    y: 10.0 * position[0] as f64,
+                },
+                from: current.tick,
+                removed,
+            });
+        }
+    }
+    pickups
 }
 
 #[derive(Default, Serialize)]
@@ -288,6 +350,7 @@ struct LifeData<'a> {
     died: bool,
     death: Option<Tick>,
     samples: &'a [Sample],
+    camo_ends: Vec<Tick>,
 }
 
 impl<'a> From<&'a Life> for LifeData<'a> {
@@ -298,6 +361,7 @@ impl<'a> From<&'a Life> for LifeData<'a> {
             died: life.died,
             death: life.death,
             samples: &life.samples,
+            camo_ends: Vec::new(),
         }
     }
 }
@@ -617,7 +681,23 @@ fn parse_film_inner(chunks: &JsValue, teams: &[PlayerTeamInput]) -> Result<Strin
         })
         .or_else(|| hill_score_with_teams(&film, teams));
     let clock = film.clock();
-    let lives = authoritative_lives(&film);
+    let mut camo_ends = BTreeMap::new();
+    let mut camo_pickups = None;
+    let shroud_flights = shroud_flight_keys(&film, &mut camo_ends, &mut camo_pickups);
+    let mut lives = authoritative_lives(&film);
+    for life in &mut lives {
+        if let (Some(entity), Some(first), Some(last)) =
+            (life.entity, life.samples.first(), life.samples.last())
+        {
+            if let Some(ends) = camo_ends.get(&entity) {
+                life.camo_ends = ends
+                    .iter()
+                    .copied()
+                    .filter(|tick: &Tick| *tick >= first.tick && *tick <= last.tick)
+                    .collect();
+            }
+        }
+    }
     let owners: Vec<_> = film
         .lives()
         .iter()
@@ -665,11 +745,14 @@ fn parse_film_inner(chunks: &JsValue, teams: &[PlayerTeamInput]) -> Result<Strin
             })
             .collect(),
         world_objects: film.world_objects(),
+        camo_pickups,
         ground_weapons: film.ground_weapons(),
         grenade_flights: film
             .grenades()
             .iter()
-            .map(|flight| GrenadeFlightData {
+            .enumerate()
+            .filter(|(index, _)| !shroud_flights.contains(&(true, *index)))
+            .map(|(_, flight)| GrenadeFlightData {
                 player: flight.path.first().map_or(flight.player, |point| {
                     path_player(flight.player, point.tick, &owners)
                 }),
@@ -678,6 +761,44 @@ fn parse_film_inner(chunks: &JsValue, teams: &[PlayerTeamInput]) -> Result<Strin
                 end: flight.end,
                 deleted: flight.deleted,
             })
+            .collect(),
+        projectile_flights: film
+            .projectiles()
+            .iter()
+            .enumerate()
+            .map(|(index, flight)| ProjectileFlightData {
+                player: flight.player.map(|player| {
+                    flight
+                        .path
+                        .first()
+                        .map_or(player, |point| path_player(player, point.tick, &owners))
+                }),
+                projectile: if shroud_flights.contains(&(false, index)) {
+                    filmshell::TagId(0x2e22ae6e)
+                } else {
+                    flight.projectile
+                },
+                path: &flight.path,
+                end: flight.end,
+                deleted: flight.deleted,
+            })
+            .chain(
+                shroud_flights
+                    .iter()
+                    .filter(|(paired, _)| *paired)
+                    .map(|&(_, index)| {
+                        let flight = &film.grenades()[index];
+                        ProjectileFlightData {
+                            player: Some(flight.path.first().map_or(flight.player, |point| {
+                                path_player(flight.player, point.tick, &owners)
+                            })),
+                            projectile: filmshell::TagId(0x2e22ae6e),
+                            path: &flight.path,
+                            end: flight.end,
+                            deleted: flight.deleted,
+                        }
+                    }),
+            )
             .collect(),
         zones: film.zones(),
         hill_score,
@@ -695,6 +816,222 @@ fn parse_film_inner(chunks: &JsValue, teams: &[PlayerTeamInput]) -> Result<Strin
         states: inventory_states(&film, &owners),
     };
     serde_json::to_string(&data).map_err(|error| JsValue::from_str(&error.to_string()))
+}
+
+fn is_camo_end(bytes: &[u8], bit: u64) -> bool {
+    if bit.saturating_add(10) > bytes.len() as u64 * 8 {
+        return false;
+    }
+    let mut reader = filmshell::format::BitReader::at(bytes, bit);
+    reader.read(3) == 2 && reader.read_bit() && reader.read(6) == 0
+}
+
+fn camo_component_end(
+    bytes: &[u8],
+    op: &payload::EntityOp,
+    table: &Table,
+    params: &Params,
+) -> bool {
+    let payload::OpKind::Update { list, fields } = &op.kind else {
+        return false;
+    };
+    if op.entity_type != Some(payload::BIPED) || fields.camo != Some(2) {
+        return false;
+    }
+    let mut header = filmshell::format::BitReader::at(bytes, op.at as u64 + 15);
+    if header.read_bit() {
+        header.read(7);
+    }
+    if header.read_bit() {
+        header.read(32);
+        header.read(32);
+    } else {
+        let count = header.read(3);
+        for _ in 0..count {
+            header.read(6);
+        }
+    }
+    let parsed = components::parse(bytes, header.position() as i64, list, table, params);
+    if parsed.end.is_none() {
+        return false;
+    }
+    parsed.starts.iter().any(|(row, bit)| {
+        table.get(*row) == Some(Component::Camo)
+            && u64::try_from(*bit).is_ok_and(|bit| is_camo_end(bytes, bit))
+    })
+}
+
+fn shroud_flight_keys(
+    film: &Film,
+    camo_ends: &mut BTreeMap<EntityId, Vec<Tick>>,
+    camo_pickups: &mut Option<Vec<CamoPickup>>,
+) -> BTreeSet<(bool, usize)> {
+    let Some(level) = film.level() else {
+        return BTreeSet::new();
+    };
+    let raw = film.raw();
+    let mut shroud_births = BTreeSet::new();
+    for frame in raw.frames() {
+        let payload = frame.payload();
+        for bit in 0..(payload.len() as u64 * 8).saturating_sub(127) {
+            let mut header = filmshell::format::BitReader::at(payload, bit);
+            if header.read(3) != 1 {
+                continue;
+            }
+            let entity = header.read(13);
+            header.read(2);
+            if header.read(6) != 41 || !(1024..1280).contains(&entity) {
+                continue;
+            }
+            let mut primer = filmshell::format::BitReader::at(payload, bit + 19);
+            if primer.read(23) != 0x4c0c00 >> 1 {
+                continue;
+            }
+            let mut tag = filmshell::format::BitReader::at(payload, bit + 43);
+            let tag = (tag.read(16) << 16) | tag.read(16);
+            let mut marker = filmshell::format::BitReader::at(payload, bit + 106);
+            if tag == 0x2e22ae6e && marker.read(16) == 0x8001 {
+                shroud_births.insert((frame.tick, entity));
+            }
+        }
+    }
+    let Some(first) = raw.frames().next() else {
+        return BTreeSet::new();
+    };
+    let framing = if first.timestamp_us.is_some() {
+        Framing::Packets
+    } else {
+        Framing::Markers
+    };
+    let mut chunks = vec![raw.header_chunk().to_vec()];
+    chunks.extend(raw.replay_chunks().map(|(_, chunk)| chunk.to_vec()));
+    let table = Table::read(&chunks[0], "biped-");
+    let raw_film = RawFilm::new(chunks, framing);
+    let mut params = Params::new(level.play.widths);
+    params.box_bits = level.index_bits;
+    params.play_box = level.play.index;
+    for other in level.others {
+        if let Some(widths) = params.box_widths.get_mut(other.index as usize) {
+            *widths = other.widths;
+        }
+    }
+    let snapshot_context = snapshot::Context::new(&raw_film.chunks[0], params, params.box_bits);
+    let mut snapshots = Vec::new();
+    let mut frame_index = 0;
+    for (chunk_index, chunk) in raw_film.chunks.iter().enumerate().skip(1) {
+        let Some(packets) = raw_film.packets(chunk_index) else {
+            continue;
+        };
+        let start = frame_index;
+        for packet in packets {
+            if packet.kind == 0 {
+                frame_index += 1;
+            }
+            if packet.kind != snapshot::ENTITY_TABLE {
+                continue;
+            }
+            let Some(tick) = film.clock().tick(start) else {
+                continue;
+            };
+            let items = snapshot::entities(chunk, packet.start, packet.end, &snapshot_context)
+                .into_iter()
+                .filter(|entity| entity.entity_type == 37 && entity.flags == 3)
+                .filter_map(|entity| {
+                    let (creation, state) = snapshot::creation(chunk, &entity)?;
+                    if creation.tag != 0xe7be9f5c {
+                        return None;
+                    }
+                    let position = snapshot::raw_position(chunk, &entity, state)?;
+                    (position != [0.0, 0.0, 0.0])
+                        .then_some(((entity.index, entity.generation), position))
+                })
+                .collect();
+            snapshots.push(CamoSnapshot { tick, items });
+        }
+    }
+    let mut deletions = BTreeMap::<(u32, u32), Vec<Tick>>::new();
+    let mut decoded = research_grenades::Flights::default();
+    let mut reader = research_grenades::reader(&mut decoded);
+    let mut camo_reader = |frame: usize, bytes: &[u8], payload: &payload::Payload| {
+        let (Some(table), Some(tick)) = (&table, film.clock().tick(frame)) else {
+            return;
+        };
+        for op in &payload.ops {
+            if matches!(op.kind, payload::OpKind::Delete) {
+                deletions
+                    .entry((op.index, op.generation))
+                    .or_default()
+                    .push(tick);
+            }
+            if !camo_component_end(bytes, op, table, &params) {
+                continue;
+            }
+            if let Some(entity) = op.biped_id().and_then(|id| u16::try_from(id).ok()) {
+                camo_ends.entry(EntityId(entity)).or_default().push(tick);
+            }
+        }
+    };
+    let mut readers: [&mut Reader<'_>; 2] = [&mut reader, &mut camo_reader];
+    payload::walk_shared(&raw_film, params, &mut readers);
+    drop(readers);
+    drop(reader);
+    drop(camo_reader);
+    if !snapshots.is_empty() {
+        *camo_pickups = Some(camo_pickups_from_snapshots(&snapshots, &deletions));
+    }
+    let Some(coordinates) = film.coordinates() else {
+        return BTreeSet::new();
+    };
+    decoded
+        .projectiles
+        .iter()
+        .filter(|projectile| {
+            projectile.tag == 0x2e22ae6e
+                || usize::try_from(projectile.from)
+                    .ok()
+                    .and_then(|frame| film.clock().tick(frame))
+                    .is_some_and(|tick| shroud_births.contains(&(tick, projectile.entity)))
+        })
+        .filter_map(|projectile| {
+            let &(frame, box_index, codes) = projectile.path.first()?;
+            let tick = film.clock().tick(usize::try_from(frame).ok()?)?;
+            let source = level.level_box(box_index)?;
+            let window = [0, 1].map(|axis| {
+                if box_index == level.play.index {
+                    codes[axis] as f64
+                } else {
+                    (source.engine(axis, codes[axis]) - level.play.min[axis] as f64)
+                        * 2f64.powi(level.play.widths[axis] as i32)
+                        / (level.play.max[axis] as f64 - level.play.min[axis] as f64)
+                        - 0.5
+                }
+            });
+            let x = coordinates.offset_x
+                - coordinates.scale_x * window[1] * 2f64.powi(15 - level.play.widths[1] as i32);
+            let y = coordinates.offset_y
+                + coordinates.scale_y * window[0] * 2f64.powi(15 - level.play.widths[0] as i32);
+            let candidates = film
+                .grenades()
+                .iter()
+                .enumerate()
+                .map(|(index, flight)| ((true, index), flight.path.first()))
+                .chain(
+                    film.projectiles()
+                        .iter()
+                        .enumerate()
+                        .map(|(index, flight)| ((false, index), flight.path.first())),
+                );
+            let mut matching = candidates.filter(|(_, point)| {
+                point.is_some_and(|point| {
+                    point.tick == tick
+                        && (point.position.x - x).abs() < 1e-8
+                        && (point.position.y - y).abs() < 1e-8
+                })
+            });
+            let (key, _) = matching.next()?;
+            matching.next().is_none().then_some(key)
+        })
+        .collect()
 }
 
 fn hill_score_with_teams(film: &Film, teams: &[PlayerTeamInput]) -> Option<HillScoreData> {
@@ -796,6 +1133,61 @@ fn read_u32(value: &JsValue, field: &str) -> Result<u32, JsValue> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn camo_end_requires_the_complete_default_component() {
+        assert!(is_camo_end(&[0x50, 0x00], 0));
+        assert!(!is_camo_end(&[0x50], 0));
+        assert!(!is_camo_end(&[0x58, 0x00], 0));
+        assert!(!is_camo_end(&[0x40, 0x00], 0));
+        assert!(!is_camo_end(&[0x30, 0x00], 0));
+    }
+
+    #[test]
+    fn camo_seen_in_only_one_snapshot_ends_at_its_entity_deletion() {
+        let snapshots = [
+            CamoSnapshot {
+                tick: Tick(1200),
+                items: vec![((768, 2), [2.0, -4.0, 1.0])],
+            },
+            CamoSnapshot {
+                tick: Tick(2400),
+                items: vec![],
+            },
+        ];
+        let deletions = BTreeMap::from([((768, 2), vec![Tick(2091)])]);
+        let pickups = camo_pickups_from_snapshots(&snapshots, &deletions);
+        assert_eq!(pickups.len(), 1);
+        assert_eq!(pickups[0].from, Tick(1200));
+        assert_eq!(pickups[0].removed, Some(Tick(2091)));
+        assert_eq!((pickups[0].position.x, pickups[0].position.y), (40.0, 20.0));
+    }
+
+    #[test]
+    fn restores_shrouds_from_real_film() {
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../packages/match-downloader/films/e4f0dcd3-629d-4ddc-b8cd-b16b4a22097f");
+        if !fixture.exists() {
+            return;
+        }
+        let manifest: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(fixture.join("manifest.json")).unwrap()).unwrap();
+        let chunks: Vec<_> = manifest["CustomData"]["Chunks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|chunk| {
+                let index = chunk["Index"].as_u64().unwrap() as u32;
+                Chunk::new(
+                    index,
+                    ChunkKind::from_manifest(chunk["ChunkType"].as_u64().unwrap() as u32).unwrap(),
+                    std::fs::read(fixture.join(format!("filmChunk{index}"))).unwrap(),
+                )
+            })
+            .collect();
+        let film = Film::from_chunks(chunks).unwrap();
+        assert!(!shroud_flight_keys(&film, &mut BTreeMap::new(), &mut None).is_empty());
+    }
 
     #[test]
     fn inventory_follows_the_corrected_body_owner_and_preserves_initial_state() {
