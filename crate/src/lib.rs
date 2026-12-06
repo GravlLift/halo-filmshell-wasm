@@ -34,7 +34,7 @@ struct FilmData<'a> {
     world_objects: &'a [WorldObject],
     #[serde(skip_serializing_if = "Option::is_none")]
     camo_pickups: Option<Vec<CamoPickup>>,
-    ground_weapons: &'a [GroundWeapon],
+    ground_weapons: Vec<GroundWeaponData<'a>>,
     grenade_flights: Vec<GrenadeFlightData<'a>>,
     projectile_flights: Vec<ProjectileFlightData<'a>>,
     zones: &'a [Zone],
@@ -51,6 +51,20 @@ struct FilmData<'a> {
 struct PlayerTeamInput {
     xuid: String,
     team: u32,
+}
+
+#[derive(Serialize)]
+struct GroundWeaponData<'a> {
+    #[serde(flatten)]
+    weapon: &'a GroundWeapon,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    path: Option<Vec<GroundPointData>>,
+}
+
+#[derive(Serialize)]
+struct GroundPointData {
+    tick: Tick,
+    position: filmshell::Position,
 }
 
 #[derive(Serialize)]
@@ -683,7 +697,9 @@ fn parse_film_inner(chunks: &JsValue, teams: &[PlayerTeamInput]) -> Result<Strin
     let clock = film.clock();
     let mut camo_ends = BTreeMap::new();
     let mut camo_pickups = None;
-    let shroud_flights = shroud_flight_keys(&film, &mut camo_ends, &mut camo_pickups);
+    let mut ground_paths = BTreeMap::new();
+    let shroud_flights =
+        shroud_flight_keys(&film, &mut camo_ends, &mut camo_pickups, &mut ground_paths);
     let mut lives = authoritative_lives(&film);
     for life in &mut lives {
         if let (Some(entity), Some(first), Some(last)) =
@@ -746,7 +762,15 @@ fn parse_film_inner(chunks: &JsValue, teams: &[PlayerTeamInput]) -> Result<Strin
             .collect(),
         world_objects: film.world_objects(),
         camo_pickups,
-        ground_weapons: film.ground_weapons(),
+        ground_weapons: film
+            .ground_weapons()
+            .iter()
+            .enumerate()
+            .map(|(index, weapon)| GroundWeaponData {
+                weapon,
+                path: ground_paths.remove(&index),
+            })
+            .collect(),
         grenade_flights: film
             .grenades()
             .iter()
@@ -865,6 +889,7 @@ fn shroud_flight_keys(
     film: &Film,
     camo_ends: &mut BTreeMap<EntityId, Vec<Tick>>,
     camo_pickups: &mut Option<Vec<CamoPickup>>,
+    ground_paths: &mut BTreeMap<usize, Vec<GroundPointData>>,
 ) -> BTreeSet<(bool, usize)> {
     let Some(level) = film.level() else {
         return BTreeSet::new();
@@ -971,7 +996,74 @@ fn shroud_flight_keys(
             }
         }
     };
-    let mut readers: [&mut Reader<'_>; 2] = [&mut reader, &mut camo_reader];
+    let mut ground_entities = BTreeMap::new();
+    let mut ground_reader = |frame: usize, _: &[u8], payload: &payload::Payload| {
+        let (Some(tick), Some(coordinates)) = (film.clock().tick(frame), film.coordinates()) else {
+            return;
+        };
+        for op in &payload.ops {
+            let entity = (op.index, op.generation);
+            match (&op.entity_type, &op.kind) {
+                (Some(42), payload::OpKind::Create { tag: Some(tag) })
+                    if matches!(*tag, 0x0017592c | 0x2a392328) =>
+                {
+                    ground_entities.remove(&entity);
+                    let mut matching = film
+                        .ground_weapons()
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, weapon)| weapon.tag.0 == *tag && weapon.from == tick);
+                    if let Some((index, _)) = matching.next() {
+                        if matching.next().is_none() {
+                            ground_entities.insert(entity, index);
+                            ground_paths.entry(index).or_default();
+                        }
+                    }
+                }
+                (Some(42), payload::OpKind::Update { fields, .. }) => {
+                    let (Some(&index), Some((box_index, codes))) =
+                        (ground_entities.get(&entity), fields.position)
+                    else {
+                        continue;
+                    };
+                    let Some(source) = level.level_box(box_index) else {
+                        continue;
+                    };
+                    let window = [0, 1].map(|axis| {
+                        if box_index == level.play.index {
+                            codes[axis] as f64
+                        } else {
+                            (source.engine(axis, codes[axis]) - level.play.min[axis] as f64)
+                                * 2f64.powi(level.play.widths[axis] as i32)
+                                / (level.play.max[axis] as f64 - level.play.min[axis] as f64)
+                                - 0.5
+                        }
+                    });
+                    ground_paths
+                        .entry(index)
+                        .or_default()
+                        .push(GroundPointData {
+                            tick,
+                            position: filmshell::Position::new(
+                                coordinates.offset_x
+                                    - coordinates.scale_x
+                                        * window[1]
+                                        * 2f64.powi(15 - level.play.widths[1] as i32),
+                                coordinates.offset_y
+                                    + coordinates.scale_y
+                                        * window[0]
+                                        * 2f64.powi(15 - level.play.widths[0] as i32),
+                            ),
+                        });
+                }
+                (_, payload::OpKind::Delete) => {
+                    ground_entities.remove(&entity);
+                }
+                _ => {}
+            }
+        }
+    };
+    let mut readers: [&mut Reader<'_>; 3] = [&mut reader, &mut camo_reader, &mut ground_reader];
     payload::walk_shared(&raw_film, params, &mut readers);
     drop(readers);
     drop(reader);
@@ -1186,7 +1278,10 @@ mod tests {
             })
             .collect();
         let film = Film::from_chunks(chunks).unwrap();
-        assert!(!shroud_flight_keys(&film, &mut BTreeMap::new(), &mut None).is_empty());
+        assert!(
+            !shroud_flight_keys(&film, &mut BTreeMap::new(), &mut None, &mut BTreeMap::new())
+                .is_empty()
+        );
     }
 
     #[test]
