@@ -1,4 +1,4 @@
-use filmshell::game::{Grenade, Level, LevelBox};
+use filmshell::game::{Grenade, Level, LevelBox, Medal};
 use filmshell::research::{
     components::{self, Component, Params, Table},
     container::{Film as RawFilm, Framing},
@@ -42,6 +42,7 @@ struct FilmData<'a> {
     events: Vec<Cow<'a, TimedEvent>>,
     kills: Vec<KillData<'a>>,
     highlights: &'a [Highlight],
+    medal_names: BTreeMap<u32, &'static str>,
     medals: Vec<MedalData>,
     scoreboard: &'a Scoreboard,
     states: Vec<PlayerStateData<'a>>,
@@ -832,6 +833,9 @@ fn parse_film_inner(chunks: &JsValue, teams: &[PlayerTeamInput]) -> Result<Strin
             .map(|(tick, kill)| KillData { tick, kill })
             .collect(),
         highlights: film.highlights(),
+        medal_names: (0..=u8::MAX as u32)
+            .filter_map(|index| Medal::from_index(index).map(|medal| (index, medal.name())))
+            .collect(),
         medals: film
             .medals()
             .map(|(tick, award)| MedalData { tick, award })
