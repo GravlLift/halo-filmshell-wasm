@@ -34,6 +34,8 @@ struct FilmData<'a> {
     world_objects: &'a [WorldObject],
     #[serde(skip_serializing_if = "Option::is_none")]
     camo_pickups: Option<Vec<CamoPickup>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    weapon_pickups: Option<Vec<WeaponPickup>>,
     ground_weapons: Vec<GroundWeaponData<'a>>,
     grenade_flights: Vec<GrenadeFlightData<'a>>,
     projectile_flights: Vec<ProjectileFlightData<'a>>,
@@ -150,6 +152,87 @@ struct CamoPickup {
     position: CamoPosition,
     from: Tick,
     removed: Option<Tick>,
+    ready_at: Tick,
+}
+
+struct CamoBirth {
+    tick: Tick,
+    pad: Option<(u32, u32, [u32; 3])>,
+}
+
+#[derive(Serialize)]
+struct WeaponPickup {
+    tag: filmshell::TagId,
+    position: filmshell::Position,
+    from: Tick,
+    removed: Option<Tick>,
+    ready_at: Tick,
+}
+
+struct RackWeaponBirth {
+    tag: u32,
+    tick: Tick,
+    pad: (u32, u32, [u32; 3]),
+    position: filmshell::Position,
+}
+
+fn weapon_pickups_from_births(
+    births: &BTreeMap<(u32, u32), RackWeaponBirth>,
+    deletions: &BTreeMap<(u32, u32), Vec<Tick>>,
+) -> Vec<WeaponPickup> {
+    let mut ordered: Vec<_> = births.iter().collect();
+    ordered.sort_by_key(|(_, birth)| birth.tick);
+    let mut consumed = BTreeSet::new();
+    let mut pickups = Vec::new();
+    for (&entity, birth) in ordered {
+        if consumed.contains(&entity) {
+            continue;
+        }
+        let deletion = deletions
+            .get(&entity)
+            .and_then(|ticks| ticks.iter().copied().find(|tick| *tick >= birth.tick));
+        let replacement = deletion.and_then(|ready| {
+            births
+                .iter()
+                .find(|(other, candidate)| {
+                    **other != entity
+                        && candidate.tick == ready
+                        && candidate.pad == birth.pad
+                        && candidate.tag == birth.tag
+                })
+                .map(|(&other, _)| (other, ready))
+        });
+        let (ready_at, removed) = if let Some((successor, ready)) = replacement {
+            consumed.insert(successor);
+            (
+                ready,
+                deletions
+                    .get(&successor)
+                    .and_then(|ticks| ticks.iter().copied().find(|tick| *tick >= ready)),
+            )
+        } else {
+            let pending = deletion.is_none()
+                && births
+                    .values()
+                    .any(|other| other.tick < birth.tick && other.pad == birth.pad);
+            (
+                if pending {
+                    Tick(birth.tick.0 + 1800)
+                } else {
+                    birth.tick
+                },
+                deletion,
+            )
+        };
+        pickups.push(WeaponPickup {
+            tag: filmshell::TagId(birth.tag),
+            position: birth.position,
+            from: birth.tick,
+            ready_at,
+            removed,
+        });
+    }
+    pickups
 }
 
 #[derive(Serialize)]
@@ -166,11 +249,16 @@ struct CamoSnapshot {
 fn camo_pickups_from_snapshots(
     snapshots: &[CamoSnapshot],
     deletions: &BTreeMap<(u32, u32), Vec<Tick>>,
+    births: &BTreeMap<(u32, u32), CamoBirth>,
 ) -> Vec<CamoPickup> {
     let mut pickups = Vec::new();
+    let mut replaced = BTreeSet::new();
     for (index, current) in snapshots.iter().enumerate() {
         let next = snapshots.get(index + 1).map(|snapshot| snapshot.tick);
         for &(entity, position) in &current.items {
+            if replaced.contains(&entity) {
+                continue;
+            }
             let deletion = deletions
                 .get(&entity)
                 .and_then(|ticks| ticks.iter().copied().find(|tick| *tick >= current.tick));
@@ -179,14 +267,45 @@ fn camo_pickups_from_snapshots(
                 (Some(next), None) => Some(next),
                 (None, deletion) => deletion,
             };
+            let replacement = births.get(&entity).and_then(|birth| {
+                let pad = birth.pad?;
+                let ready = deletion?;
+                births
+                    .iter()
+                    .find(|(other, candidate)| {
+                        **other != entity && candidate.tick == ready && candidate.pad == Some(pad)
+                    })
+                    .map(|(other, _)| (birth.tick, ready, *other))
+            });
+            let (from, ready_at, removed) = if let Some((from, ready, successor)) = replacement {
+                replaced.insert(entity);
+                replaced.insert(successor);
+                let removed = deletions
+                    .get(&successor)
+                    .and_then(|ticks| ticks.iter().copied().find(|tick| *tick >= ready));
+                (from, ready, removed)
+            } else {
+                let pending = births.get(&entity).filter(|birth| {
+                    deletion.is_none()
+                        && birth.pad.is_some()
+                        && births
+                            .values()
+                            .any(|other| other.tick < birth.tick && other.pad == birth.pad)
+                });
+                match pending {
+                    Some(birth) => (birth.tick, Tick(birth.tick.0 + 1800), removed),
+                    None => (current.tick, current.tick, removed),
+                }
+            };
             pickups.push(CamoPickup {
                 tag: filmshell::TagId(0xe7be9f5c),
                 position: CamoPosition {
                     x: -10.0 * position[1] as f64,
                     y: 10.0 * position[0] as f64,
                 },
-                from: current.tick,
+                from,
                 removed,
+                ready_at,
             });
         }
     }
@@ -698,9 +817,15 @@ fn parse_film_inner(chunks: &JsValue, teams: &[PlayerTeamInput]) -> Result<Strin
     let clock = film.clock();
     let mut camo_ends = BTreeMap::new();
     let mut camo_pickups = None;
+    let mut weapon_pickups = None;
     let mut ground_paths = BTreeMap::new();
-    let shroud_flights =
-        shroud_flight_keys(&film, &mut camo_ends, &mut camo_pickups, &mut ground_paths);
+    let shroud_flights = shroud_flight_keys(
+        &film,
+        &mut camo_ends,
+        &mut camo_pickups,
+        &mut ground_paths,
+        &mut weapon_pickups,
+    );
     let mut lives = authoritative_lives(&film);
     for life in &mut lives {
         if let (Some(entity), Some(first), Some(last)) =
@@ -763,6 +888,7 @@ fn parse_film_inner(chunks: &JsValue, teams: &[PlayerTeamInput]) -> Result<Strin
             .collect(),
         world_objects: film.world_objects(),
         camo_pickups,
+        weapon_pickups,
         ground_weapons: film
             .ground_weapons()
             .iter()
@@ -894,6 +1020,7 @@ fn shroud_flight_keys(
     camo_ends: &mut BTreeMap<EntityId, Vec<Tick>>,
     camo_pickups: &mut Option<Vec<CamoPickup>>,
     ground_paths: &mut BTreeMap<usize, Vec<GroundPointData>>,
+    weapon_pickups: &mut Option<Vec<WeaponPickup>>,
 ) -> BTreeSet<(bool, usize)> {
     let Some(level) = film.level() else {
         return BTreeSet::new();
@@ -979,6 +1106,8 @@ fn shroud_flight_keys(
         }
     }
     let mut deletions = BTreeMap::<(u32, u32), Vec<Tick>>::new();
+    let mut camo_births = BTreeMap::new();
+    let mut weapon_births = BTreeMap::new();
     let mut decoded = research_grenades::Flights::default();
     let mut reader = research_grenades::reader(&mut decoded);
     let mut camo_reader = |frame: usize, bytes: &[u8], payload: &payload::Payload| {
@@ -986,6 +1115,43 @@ fn shroud_flight_keys(
             return;
         };
         for op in &payload.ops {
+            if let (Some(42), payload::OpKind::Create { tag: Some(tag) }, Some(fields)) =
+                (op.entity_type, &op.kind, op.init.as_deref())
+            {
+                if let (Some(Some(components::Parent::Object(parent))), Some((box_index, codes))) =
+                    (fields.parent, fields.position)
+                {
+                    if let Some(source) = level.level_box(box_index) {
+                        weapon_births.insert(
+                            (op.index, op.generation),
+                            RackWeaponBirth {
+                                tag: *tag,
+                                tick,
+                                pad: (parent, box_index, codes),
+                                position: filmshell::Position::new(
+                                    -10.0 * source.engine(1, codes[1]),
+                                    10.0 * source.engine(0, codes[0]),
+                                ),
+                            },
+                        );
+                    }
+                }
+            }
+            if matches!(
+                op.kind,
+                payload::OpKind::Create {
+                    tag: Some(0xe7be9f5c)
+                }
+            ) {
+                let pad = op.init.as_deref().and_then(|fields| {
+                    let components::Parent::Object(parent) = fields.parent?? else {
+                        return None;
+                    };
+                    let (box_index, position) = fields.position?;
+                    Some((parent, box_index, position))
+                });
+                camo_births.insert((op.index, op.generation), CamoBirth { tick, pad });
+            }
             if matches!(op.kind, payload::OpKind::Delete) {
                 deletions
                     .entry((op.index, op.generation))
@@ -1072,8 +1238,13 @@ fn shroud_flight_keys(
     drop(readers);
     drop(reader);
     drop(camo_reader);
+    *weapon_pickups = Some(weapon_pickups_from_births(&weapon_births, &deletions));
     if !snapshots.is_empty() {
-        *camo_pickups = Some(camo_pickups_from_snapshots(&snapshots, &deletions));
+        *camo_pickups = Some(camo_pickups_from_snapshots(
+            &snapshots,
+            &deletions,
+            &camo_births,
+        ));
     }
     let Some(coordinates) = film.coordinates() else {
         return BTreeSet::new();
@@ -1231,6 +1402,158 @@ mod tests {
     use super::*;
 
     #[test]
+    fn rack_weapons_join_warning_and_live_entities_without_crossing_pads() {
+        let birth = |tag, tick, parent| RackWeaponBirth {
+            tag,
+            tick: Tick(tick),
+            pad: (parent, 0, [100, 200, 300]),
+            position: filmshell::Position::new(1.0, 2.0),
+        };
+        let births = BTreeMap::from([
+            ((10, 1), birth(0x71ab0a2c, 100, 988)),
+            ((11, 1), birth(0x71ab0a2c, 1903, 988)),
+            ((12, 1), birth(0x0a1992bc, 200, 989)),
+            ((13, 1), birth(0x0a1992bc, 2003, 989)),
+            ((14, 1), birth(0x71ab0a2c, 1903, 990)),
+        ]);
+        let deletions = BTreeMap::from([
+            ((10, 1), vec![Tick(1903)]),
+            ((11, 1), vec![Tick(2100)]),
+            ((12, 1), vec![Tick(2003)]),
+            ((13, 1), vec![Tick(2300)]),
+        ]);
+        let pickups = weapon_pickups_from_births(&births, &deletions);
+        assert_eq!(pickups.len(), 3);
+        assert_eq!(pickups[0].from, Tick(100));
+        assert_eq!(pickups[0].ready_at, Tick(1903));
+        assert_eq!(pickups[0].removed, Some(Tick(2100)));
+        assert_eq!(pickups[1].ready_at, Tick(2003));
+        assert_eq!(pickups[1].removed, Some(Tick(2300)));
+        assert_eq!(pickups[2].from, pickups[2].ready_at);
+    }
+
+    #[test]
+    fn origin_power_weapon_lifecycle_from_real_film() {
+        let Ok(directory) = std::env::var("HALO_POWER_FIXTURE") else {
+            return;
+        };
+        let chunks: Vec<_> = (0..40)
+            .map(|index| {
+                Chunk::new(
+                    index,
+                    ChunkKind::from_manifest(if index == 0 { 1 } else { 2 }).unwrap(),
+                    std::fs::read(
+                        std::path::Path::new(&directory).join(format!("filmChunk{index}")),
+                    )
+                    .unwrap(),
+                )
+            })
+            .collect();
+        let film = Film::from_chunks(chunks).unwrap();
+        let mut pickups = None;
+        shroud_flight_keys(
+            &film,
+            &mut BTreeMap::new(),
+            &mut None,
+            &mut BTreeMap::new(),
+            &mut pickups,
+        );
+        let pickups = pickups.unwrap();
+        for (tag, warning, ready) in [(0x71ab0a2c, 9144, 10947), (0x0a1992bc, 10944, 12747)] {
+            let pickup = pickups
+                .iter()
+                .find(|pickup| pickup.tag.0 == tag && pickup.from == Tick(warning))
+                .unwrap();
+            assert_eq!(pickup.ready_at, Tick(ready));
+            assert!(pickup
+                .removed
+                .is_some_and(|removed| removed > pickup.ready_at));
+            assert!(!pickups
+                .iter()
+                .any(|pickup| pickup.tag.0 == tag && pickup.from == Tick(ready)));
+        }
+    }
+
+    #[test]
+    fn recharge_camo_lifecycle_from_real_film() {
+        let Ok(directory) = std::env::var("HALO_CAMO_FIXTURE") else {
+            return;
+        };
+        let chunks: Vec<_> = (0..=22)
+            .map(|index| {
+                Chunk::new(
+                    index,
+                    ChunkKind::from_manifest(if index == 0 { 1 } else { 2 }).unwrap(),
+                    std::fs::read(
+                        std::path::Path::new(&directory).join(format!("filmChunk{index}")),
+                    )
+                    .unwrap(),
+                )
+            })
+            .collect();
+        let film = Film::from_chunks(chunks).unwrap();
+        let mut pickups = None;
+        shroud_flight_keys(
+            &film,
+            &mut BTreeMap::new(),
+            &mut pickups,
+            &mut BTreeMap::new(),
+            &mut None,
+        );
+        let pickups = pickups.unwrap();
+        let respawn = pickups
+            .iter()
+            .find(|pickup| pickup.from == Tick(8740))
+            .unwrap();
+        assert_eq!(respawn.ready_at, Tick(10557));
+        assert_eq!(respawn.removed, Some(Tick(10635)));
+        assert_eq!(
+            pickups
+                .iter()
+                .filter(|pickup| pickup.ready_at == Tick(19557))
+                .count(),
+            1,
+        );
+    }
+
+    #[test]
+    fn camo_replacement_joins_warning_and_ready_lifetimes_across_snapshots() {
+        let snapshots = [9591, 10000, 10600].map(|tick| CamoSnapshot {
+            tick: Tick(tick),
+            items: vec![(
+                (if tick < 10557 { 1631 } else { 1678 }, 1),
+                [2.0, -4.0, 1.0],
+            )],
+        });
+        let pad = Some((885, 0, [97676, 130655, 16384]));
+        let births = BTreeMap::from([
+            (
+                (1631, 1),
+                CamoBirth {
+                    tick: Tick(8740),
+                    pad,
+                },
+            ),
+            (
+                (1678, 1),
+                CamoBirth {
+                    tick: Tick(10557),
+                    pad,
+                },
+            ),
+        ]);
+        let deletions = BTreeMap::from([
+            ((1631, 1), vec![Tick(10557)]),
+            ((1678, 1), vec![Tick(10635)]),
+        ]);
+        let pickups = camo_pickups_from_snapshots(&snapshots, &deletions, &births);
+        assert_eq!(pickups.len(), 1);
+        assert_eq!(pickups[0].from, Tick(8740));
+        assert_eq!(pickups[0].ready_at, Tick(10557));
+        assert_eq!(pickups[0].removed, Some(Tick(10635)));
+    }
+
+    #[test]
     fn camo_end_requires_the_complete_default_component() {
         assert!(is_camo_end(&[0x50, 0x00], 0));
         assert!(!is_camo_end(&[0x50], 0));
@@ -1252,7 +1575,7 @@ mod tests {
             },
         ];
         let deletions = BTreeMap::from([((768, 2), vec![Tick(2091)])]);
-        let pickups = camo_pickups_from_snapshots(&snapshots, &deletions);
+        let pickups = camo_pickups_from_snapshots(&snapshots, &deletions, &BTreeMap::new());
         assert_eq!(pickups.len(), 1);
         assert_eq!(pickups[0].from, Tick(1200));
         assert_eq!(pickups[0].removed, Some(Tick(2091)));
@@ -1282,10 +1605,14 @@ mod tests {
             })
             .collect();
         let film = Film::from_chunks(chunks).unwrap();
-        assert!(
-            !shroud_flight_keys(&film, &mut BTreeMap::new(), &mut None, &mut BTreeMap::new())
-                .is_empty()
-        );
+        assert!(!shroud_flight_keys(
+            &film,
+            &mut BTreeMap::new(),
+            &mut None,
+            &mut BTreeMap::new(),
+            &mut None
+        )
+        .is_empty());
     }
 
     #[test]
